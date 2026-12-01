@@ -52,6 +52,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": {"message": "not found"}})
             return
 
+        # Behave like the strictest models: refuse sampling settings.
+        if "temperature" in body:
+            self._send(400, {"error": {
+                "message": "this model does not support parameters: ['temperature']",
+                "type": "invalid_request_error",
+            }})
+            return
+
         prompt = str(body.get("messages", [{}])[-1].get("content", ""))
         self.server.calls.append({"model": body.get("model"), "prompt": prompt})
 

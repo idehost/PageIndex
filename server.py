@@ -562,13 +562,13 @@ async def tree_search(req: SearchRequest, _auth: str = Depends(verify_api_key)):
     tree_for_search = _remove_fields(_tree_nodes(tree), ["text"])
     search_prompt = _build_search_prompt(req.query, tree_for_search)
 
-    # Call LLM via LiteLLM (routes through proxy)
+    # Call LLM via LiteLLM (routes through proxy). No sampling settings such
+    # as temperature are sent: some models reject them outright.
     import litellm
     try:
         response = await litellm.acompletion(
             model=_proxy_model(model),
             messages=[{"role": "user", "content": search_prompt}],
-            temperature=0,
             timeout=config.llm.request_timeout,
             num_retries=config.llm.max_retries,
         )
@@ -653,7 +653,6 @@ async def rag_query(req: RAGRequest, _auth: str = Depends(verify_api_key)):
                 {"role": "system", "content": system},
                 {"role": "user", "content": answer_prompt},
             ],
-            temperature=0,
             timeout=config.llm.request_timeout,
             num_retries=config.llm.max_retries,
         )
