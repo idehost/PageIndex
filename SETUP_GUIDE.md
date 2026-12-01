@@ -8,8 +8,9 @@
 │                                                                      │
 │  ┌────────────────────┐     ┌──────────────────┐                    │
 │  │  PageIndex API     │────▶│  LiteLLM Proxy   │──▶ OpenAI / etc   │
-│  │  FastAPI :8000     │     │  :4000           │                    │
-│  │                    │     │  llm.up.railway  │                    │
+│  │  FastAPI :8000     │     │  :8080           │                    │
+│  │                    │     │  llm.railway     │                    │
+│  │                    │     │  .internal       │                    │
 │  └──┬──────────┬──────┘     └──────────────────┘                    │
 │     │          │                                                     │
 │     ▼          ▼                                                     │
@@ -44,25 +45,25 @@ git clone https://github.com/YOUR_USERNAME/PageIndex.git
 cd PageIndex
 ```
 
-### 2. Add production files to the repo root
+### 2. What is in this repo
 
-Copy all these files into the root of your forked repo:
+The PageIndex library itself is not kept here. It is installed from PyPI at
+the version pinned in `requirements.txt`. This repo holds only the API server
+around it:
 
 ```
 PageIndex/
-├── pageindex/           # existing PageIndex source
-├── cookbook/             # existing
-├── run_pageindex.py     # existing
-├── requirements.txt     # REPLACE with production version
-├── server.py            # NEW — FastAPI server
-├── config.py            # NEW — configuration management
-├── db.py                # NEW — PostgreSQL layer
-├── cache.py             # NEW — Redis caching
-├── storage.py           # NEW — Volume file storage
-├── models.py            # NEW — API schemas
-├── Dockerfile           # NEW — container build
-├── railway.toml         # NEW — Railway config
-└── .env.example         # NEW — env var template
+├── requirements.txt     # pins pageindex, litellm and the server packages
+├── server.py            # FastAPI server
+├── config.py            # settings read from environment variables
+├── db.py                # PostgreSQL layer
+├── cache.py             # Redis caching
+├── storage.py           # Volume file storage
+├── models.py            # API schemas
+├── Dockerfile           # container build
+├── railway.toml         # Railway config
+├── tests/               # run before every update is merged
+└── .github/             # Dependabot and the CI workflow
 ```
 
 ### 3. Push to GitHub
@@ -104,8 +105,10 @@ git push origin main
 Click PageIndex service → **Variables** tab → Add these:
 
 ```
-# LiteLLM connection
-LITELLM_PROXY_URL = https://llm.up.railway.app
+# LiteLLM connection, over Railway's private network.
+# The port must be the one LiteLLM listens on (8080).
+LITELLM_PROXY_URL = http://llm.railway.internal:8080
+# A virtual key created in the LiteLLM UI for PageIndex. Not the master key.
 LITELLM_PROXY_KEY = sk-your-litellm-key
 
 # PostgreSQL (use Railway variable references)
@@ -118,8 +121,11 @@ PGPASSWORD = ${{Postgres.PGPASSWORD}}
 # Redis (use Railway variable reference)
 REDIS_URL = ${{Redis.REDIS_URL}}
 
-# Model default
+# Model default. Must be a model name that exists in the LiteLLM proxy.
 PAGEINDEX_DEFAULT_MODEL = gpt-4o-2024-11-20
+
+# Protects this API. Callers send it as "Authorization: Bearer <key>".
+PAGEINDEX_API_KEY = a-long-random-string
 
 # Storage
 STORAGE_VOLUME_PATH = /data/pdfs
@@ -147,7 +153,13 @@ Expected response:
   "status": "healthy",
   "service": "pageindex",
   "version": "1.0.0",
-  "litellm_proxy": "https://llm.up.railway.app",
+  "litellm_proxy": "http://llm.railway.internal:8080",
+  "litellm": {
+    "status": "healthy",
+    "models": 12,
+    "default_model": "gpt-4o-2024-11-20",
+    "default_model_listed": true
+  },
   "database": {
     "status": "healthy",
     "pool_size": 2,
@@ -227,28 +239,57 @@ Force-clear cached data for a document.
 
 ## How LiteLLM integration works
 
-The `server.py` sets two environment variables at startup:
+Every LLM call goes to your LiteLLM proxy. At startup `server.py` points the
+LiteLLM library at the proxy:
 
 ```python
-os.environ["OPENAI_API_BASE"] = "https://llm.up.railway.app/v1"
-os.environ["OPENAI_API_KEY"]  = "<your proxy key>"
+os.environ["OPENAI_API_BASE"] = "http://llm.railway.internal:8080/v1"
+os.environ["OPENAI_API_KEY"]  = "<LITELLM_PROXY_KEY>"
 ```
 
-Since PageIndex uses `litellm` internally for all LLM calls, and LiteLLM
-checks `OPENAI_API_BASE` first, every call routes through your proxy.
-
-This means you can use any model your LiteLLM proxy supports:
+It then sends each model name to the proxy unchanged, so a model works here
+exactly when it exists in the proxy. Use the name shown in the LiteLLM UI:
 
 ```bash
-# OpenAI via proxy
 curl -X POST .../v1/rag -d '{"doc_id":"...", "query":"...", "model":"gpt-4o"}'
-
-# Claude via proxy
-curl -X POST .../v1/rag -d '{"doc_id":"...", "query":"...", "model":"anthropic/claude-sonnet-4-20250514"}'
-
-# Local model via proxy
-curl -X POST .../v1/rag -d '{"doc_id":"...", "query":"...", "model":"ollama/llama3"}'
+curl -X POST .../v1/rag -d '{"doc_id":"...", "query":"...", "model":"claude-sonnet-4-6"}'
 ```
+
+`GET /health` checks this connection. Its `litellm` block says:
+
+| `status` | Meaning |
+|----------|---------|
+| `healthy` | The URL, port and key all work. |
+| `unreachable` | Wrong URL or port, or LiteLLM is down. |
+| `unauthorized` | LiteLLM rejected `LITELLM_PROXY_KEY`. |
+
+`default_model_listed: false` means `PAGEINDEX_DEFAULT_MODEL` is not a model
+this key can see in the proxy.
+
+---
+
+## How updates work
+
+1. VectifyAI publishes a new PageIndex release on PyPI.
+2. Dependabot opens a PR that bumps the `pageindex` line in `requirements.txt`.
+3. The CI workflow installs it and runs the tests against a real PostgreSQL
+   and Redis: upload, index, search, answer, delete.
+4. If the tests pass and it is a plain release, the PR merges on its own.
+5. Railway sees the push to `main` and redeploys.
+
+If the tests fail, the PR stays open and the running service is untouched.
+
+To undo an update, open the merged PR in GitHub and click Revert. Railway
+redeploys the previous version.
+
+To run the tests yourself you need PostgreSQL and Redis running locally:
+
+```bash
+pip install -r requirements.txt pytest
+PGHOST=localhost PGUSER=postgres PGPASSWORD=postgres PGDATABASE=pageindex   REDIS_URL=redis://localhost:6379/0 pytest
+```
+
+Without `PGHOST` set, only the tests that need no services run.
 
 ---
 
@@ -310,6 +351,7 @@ Client sends query + doc_id
 | Redis "disabled" | REDIS_URL not set | Add `${{Redis.REDIS_URL}}` to variables |
 | Volume "not writable" | Volume not attached | Settings → Volumes → attach at `/data/pdfs` |
 | "Too many documents processing" (429) | Hit concurrent limit | Wait or increase `MAX_CONCURRENT_INDEXING` |
-| LLM call failed (502) | Proxy URL wrong | Verify `LITELLM_PROXY_URL` matches your service |
+| LLM call failed (502), or every document fails | Proxy URL, port or key wrong | Open `/health` and read the `litellm` block |
+| A model works in LiteLLM but not here | Model name differs | Use the exact name from the LiteLLM UI |
 | Tree generation timeout | Large PDF + slow model | Use `max_pages_per_node=5` or faster model |
 | OOM during indexing | Large PDF on small plan | Upgrade Railway plan or limit PDF size |

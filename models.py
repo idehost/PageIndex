@@ -95,6 +95,7 @@ class HealthResponse(BaseModel):
     service: str = "pageindex"
     version: str = "1.0.0"
     litellm_proxy: str
+    litellm: dict
     database: dict
     redis: dict
     storage: dict

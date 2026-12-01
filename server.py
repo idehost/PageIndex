@@ -12,11 +12,12 @@ Full-featured FastAPI server with:
 """
 
 import asyncio
-import copy
 import json
 import logging
 import os
 import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -62,18 +63,86 @@ def configure_litellm(cfg: AppConfig):
     PageIndex uses litellm internally, so setting OPENAI_API_BASE routes
     all completion calls through your proxy.
     """
-    proxy_url = cfg.llm.proxy_url
-    if proxy_url:
-        base_url = f"{proxy_url.rstrip('/')}"
-        # If the URL doesn't end with /v1, add it
-        if not base_url.endswith("/v1"):
-            base_url = f"{base_url}/v1"
+    base_url = _proxy_base_url(cfg)
+    if base_url:
+        # Both names are in use across LiteLLM and OpenAI SDK versions.
         os.environ["OPENAI_API_BASE"] = base_url
+        os.environ["OPENAI_BASE_URL"] = base_url
         if cfg.llm.proxy_key:
             os.environ["OPENAI_API_KEY"] = cfg.llm.proxy_key
-        logger.info(f"LiteLLM proxy configured: {proxy_url}")
+        logger.info(f"LiteLLM proxy configured: {cfg.llm.proxy_url}")
     else:
         logger.warning("No LITELLM_PROXY_URL — using direct LLM provider keys")
+
+
+def _proxy_base_url(cfg: AppConfig) -> str:
+    """The proxy's OpenAI-compatible base URL, ending in /v1. Empty if unset."""
+    proxy_url = (cfg.llm.proxy_url or "").rstrip("/")
+    if not proxy_url:
+        return ""
+    return proxy_url if proxy_url.endswith("/v1") else f"{proxy_url}/v1"
+
+
+def _proxy_model(model: str) -> str:
+    """
+    Name a model so the call always goes to the LiteLLM proxy.
+
+    The `openai/` prefix means "send this name, unchanged, to the
+    OpenAI-compatible server at OPENAI_API_BASE". Without it, a name such as
+    `anthropic/claude-...` or `gemini-...` would make the LiteLLM library call
+    that provider directly, skip the proxy, and fail for lack of a key.
+    """
+    if not config or not config.llm.proxy_url:
+        return model
+    if model.startswith(("openai/", "litellm_proxy/")):
+        return model
+    return f"openai/{model}"
+
+
+# ── LiteLLM proxy health ─────────────────────────────────────────
+
+_LITELLM_HEALTH_TTL = 30  # seconds
+_litellm_health: dict = {"at": 0.0, "result": None}
+
+
+def _probe_litellm(base_url: str, key: str, default_model: str) -> dict:
+    """List the proxy's models with our key: proves URL, port and key in one call."""
+    request = urllib.request.Request(
+        f"{base_url}/models",
+        headers={"Authorization": f"Bearer {key}"} if key else {},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return {"status": "unauthorized", "detail": "LITELLM_PROXY_KEY was rejected"}
+        return {"status": "unhealthy", "detail": f"HTTP {e.code}"}
+    except Exception as e:
+        return {"status": "unreachable", "detail": f"{type(e).__name__}: {e}"}
+
+    model_ids = {m.get("id") for m in payload.get("data", [])}
+    return {
+        "status": "healthy",
+        "models": len(model_ids),
+        "default_model": default_model,
+        # False can also mean the key reaches the model through a wildcard route.
+        "default_model_listed": default_model in model_ids,
+    }
+
+
+async def check_litellm() -> dict:
+    """Health of the LiteLLM proxy connection, cached briefly."""
+    base_url = _proxy_base_url(config)
+    if not base_url:
+        return {"status": "not configured"}
+    now = time.monotonic()
+    if _litellm_health["result"] is None or now - _litellm_health["at"] > _LITELLM_HEALTH_TTL:
+        _litellm_health["result"] = await asyncio.to_thread(
+            _probe_litellm, base_url, config.llm.proxy_key, config.llm.default_model,
+        )
+        _litellm_health["at"] = now
+    return _litellm_health["result"]
 
 
 # ── App lifecycle ─────────────────────────────────────────────────
@@ -96,6 +165,12 @@ async def lifespan(app: FastAPI):
     db = Database(config.db)
     await db.connect()
     await db.initialize_schema()
+
+    # A redeploy kills in-flight indexing. Without this, those documents stay
+    # "processing" forever and count against the concurrency limit.
+    interrupted = await db.fail_interrupted_documents()
+    if interrupted:
+        logger.warning(f"Marked {interrupted} interrupted document(s) as failed")
 
     # Initialize cache
     cache = Cache(config.redis)
@@ -170,16 +245,20 @@ async def health_check():
     redis_health = await cache.health_check()
     storage_health = storage.health_check()
     doc_counts = await db.get_document_count()
+    litellm_health = await check_litellm()
 
     overall = "healthy"
     if db_health.get("status") != "healthy":
         overall = "degraded"
     if storage_health.get("status") != "healthy":
         overall = "degraded"
+    if litellm_health.get("status") != "healthy":
+        overall = "degraded"
 
     return HealthResponse(
         status=overall,
         litellm_proxy=config.llm.proxy_url or "not configured",
+        litellm=litellm_health,
         database=db_health,
         redis=redis_health,
         storage=storage_health,
@@ -192,9 +271,12 @@ async def health_check():
 @app.post("/v1/index", response_model=IndexResponse)
 async def index_document(
     file: UploadFile = File(...),
-    model: str = Query(
-        default="gpt-4o-2024-11-20",
-        description="LLM model for tree generation (must be available via LiteLLM proxy)",
+    model: Optional[str] = Query(
+        default=None,
+        description=(
+            "LLM model for tree generation, as named in the LiteLLM proxy. "
+            "Defaults to PAGEINDEX_DEFAULT_MODEL."
+        ),
     ),
     add_summary: bool = Query(default=True),
     add_node_id: bool = Query(default=True),
@@ -204,6 +286,7 @@ async def index_document(
     _auth: str = Depends(verify_api_key),
 ):
     """Upload a PDF/Markdown file and generate PageIndex tree structure."""
+    model = model or config.llm.default_model
 
     # Validate extension
     ext = os.path.splitext(file.filename or "")[1].lower()
@@ -295,27 +378,35 @@ async def _background_index(
         start_time = time.monotonic()
         try:
             logger.info(f"Indexing started: {doc_id} (model: {model})")
+            llm_model = _proxy_model(model)
+
+            # Indexing makes blocking LLM calls, so it runs in a worker thread
+            # and the API stays responsive meanwhile.
+            loop = asyncio.get_running_loop()
 
             if ext == ".pdf":
                 from pageindex import page_index_main
-                from pageindex.utils import ConfigLoader
 
-                user_opt = {"model": model}
-                user_opt.update({k: v for k, v in opts.items() if v is not None})
-                opt = ConfigLoader().load(user_opt)
-
-                # page_index_main is synchronous — run in executor
-                loop = asyncio.get_event_loop()
+                opt = _index_options(llm_model, opts)
                 tree = await loop.run_in_executor(None, page_index_main, file_path, opt)
             else:
-                from pageindex.page_index_md import md_to_tree
+                from pageindex import md_to_tree
 
-                tree = await md_to_tree(
-                    md_path=file_path,
-                    model=model,
-                    if_add_node_summary=opts.get("if_add_node_summary", "yes") == "yes",
-                    if_add_doc_description=opts.get("if_add_doc_description", "yes") == "yes",
-                )
+                def index_markdown():
+                    return asyncio.run(md_to_tree(
+                        md_path=file_path,
+                        model=llm_model,
+                        if_add_node_summary=opts.get("if_add_node_summary") or "yes",
+                        # Sections shorter than this are their own summary.
+                        # The library's CLI default; md_to_tree has none.
+                        summary_token_threshold=200,
+                        if_add_doc_description=opts.get("if_add_doc_description") or "yes",
+                        if_add_node_id=opts.get("if_add_node_id") or "yes",
+                        # Search and RAG answer from the stored node text.
+                        if_add_node_text="yes",
+                    ))
+
+                tree = await loop.run_in_executor(None, index_markdown)
 
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
 
@@ -332,9 +423,9 @@ async def _background_index(
                 processing_time_ms=elapsed_ms,
             )
 
-            # Pre-cache the tree
-            await cache.set_tree(doc_id, tree)
+            # Drop the stale "processing" status, then pre-cache the tree
             await cache.invalidate_document(doc_id)
+            await cache.set_tree(doc_id, tree)
 
             logger.info(
                 f"Indexing completed: {doc_id} "
@@ -431,26 +522,18 @@ async def delete_document(doc_id: str, _auth: str = Depends(verify_api_key)):
 # ── Tree endpoint ─────────────────────────────────────────────────
 
 @app.get("/v1/tree/{doc_id}", response_model=TreeResponse)
-async def get_tree(doc_id: str, _auth: str = Depends(verify_api_key)):
+async def get_tree(
+    doc_id: str,
+    include_text: bool = Query(
+        default=False,
+        description="Include each node's full text (large). Off by default.",
+    ),
+    _auth: str = Depends(verify_api_key),
+):
     """Get the PageIndex tree structure for a document."""
-    # Check cache
-    cached_tree = await cache.get_tree(doc_id)
-    if cached_tree:
-        return TreeResponse(doc_id=doc_id, tree=cached_tree)
-
-    # Load from database
-    tree = await db.get_document_tree(doc_id)
-    if tree is None:
-        doc = await db.get_document(doc_id)
-        if doc is None:
-            raise HTTPException(404, f"Document {doc_id} not found")
-        raise HTTPException(
-            400,
-            f"Document status is '{doc['status']}'. Tree available when 'completed'.",
-        )
-
-    # Cache for next time
-    await cache.set_tree(doc_id, tree)
+    tree = await _get_tree_or_404(doc_id)
+    if not include_text:
+        tree = _remove_fields(tree, ["text"])
     return TreeResponse(doc_id=doc_id, tree=tree)
 
 
@@ -473,14 +556,14 @@ async def tree_search(req: SearchRequest, _auth: str = Depends(verify_api_key)):
     tree = await _get_tree_or_404(req.doc_id)
 
     # Build search prompt
-    tree_for_search = _remove_fields(copy.deepcopy(tree), ["text"])
+    tree_for_search = _remove_fields(_tree_nodes(tree), ["text"])
     search_prompt = _build_search_prompt(req.query, tree_for_search)
 
     # Call LLM via LiteLLM (routes through proxy)
     import litellm
     try:
         response = await litellm.acompletion(
-            model=model,
+            model=_proxy_model(model),
             messages=[{"role": "user", "content": search_prompt}],
             temperature=0,
             timeout=config.llm.request_timeout,
@@ -562,7 +645,7 @@ async def rag_query(req: RAGRequest, _auth: str = Depends(verify_api_key)):
     import litellm
     try:
         response = await litellm.acompletion(
-            model=model,
+            model=_proxy_model(model),
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": answer_prompt},
@@ -669,10 +752,36 @@ def _remove_fields(obj, fields: list):
     return obj
 
 
+def _index_options(llm_model: str, opts: dict):
+    """PageIndex options for a PDF: library defaults plus this request's choices."""
+    from pageindex.utils import ConfigLoader
+
+    user_opt = {
+        "model": llm_model,
+        # Search and RAG answer from the stored node text.
+        "if_add_node_text": "yes",
+    }
+    user_opt.update({k: v for k, v in opts.items() if v is not None})
+    return ConfigLoader().load(user_opt)
+
+
+def _tree_nodes(tree) -> list:
+    """
+    The list of top-level nodes. PageIndex returns
+    {"doc_name": ..., "doc_description": ..., "structure": [nodes]}.
+    """
+    if isinstance(tree, dict) and "structure" in tree:
+        return tree["structure"]
+    if isinstance(tree, dict):
+        return [tree]
+    return tree or []
+
+
 def _build_node_map(tree, node_map=None) -> dict:
     """Flatten tree into {node_id: node} mapping."""
     if node_map is None:
         node_map = {}
+        tree = _tree_nodes(tree)
     if isinstance(tree, list):
         for item in tree:
             _build_node_map(item, node_map)
@@ -698,18 +807,16 @@ def _extract_page_count(tree) -> int:
         elif isinstance(node, list):
             for item in node:
                 _walk(item)
-    _walk(tree)
+    _walk(_tree_nodes(tree))
     return max_page
 
 
 def _extract_description(tree) -> str:
-    """Extract document description from tree structure."""
-    if isinstance(tree, list) and tree:
-        root = tree[0]
-    elif isinstance(tree, dict):
-        root = tree
-    else:
-        return ""
+    """Document description, falling back to the first node's summary."""
+    if isinstance(tree, dict) and tree.get("doc_description"):
+        return str(tree["doc_description"])[:500]
+    nodes = _tree_nodes(tree)
+    root = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
     return (
         root.get("description", "")
         or root.get("summary", "")

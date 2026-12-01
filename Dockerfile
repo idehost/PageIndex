@@ -1,4 +1,4 @@
-FROM python:3.14-slim AS base
+FROM python:3.15-slim AS base
 
 # Prevent Python from buffering stdout/stderr (important for Railway logs)
 ENV PYTHONUNBUFFERED=1
@@ -18,16 +18,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # ── Application code ─────────────────────────────────────────
-# Copy PageIndex source (from the forked repo)
-COPY pageindex/ ./pageindex/
-COPY run_pageindex.py .
-COPY cookbook/ ./cookbook/
-COPY examples/ ./examples/ 
-
-# Copy config if present
-COPY config.yaml* ./
-
-# Copy production server files
+# The PageIndex library itself comes from PyPI (pinned in requirements.txt).
+# Only the API server files are copied in.
 COPY config.py .
 COPY db.py .
 COPY cache.py .

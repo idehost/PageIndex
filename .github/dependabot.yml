@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Follow upstream PageIndex releases (and the LiteLLM library it runs on).
+  # The other pins in requirements.txt only change when you change them.
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    allow:
+      - dependency-name: "pageindex"
+      - dependency-name: "litellm"

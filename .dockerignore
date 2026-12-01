@@ -1,0 +1,9 @@
+.git
+.github
+.claude
+cookbook
+examples
+__pycache__
+*.pyc
+.venv
+.env*

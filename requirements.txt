@@ -1,21 +1,19 @@
-# ── PageIndex core ────────────────────────────────────────────
-litellm==1.82.0
+# ── PageIndex library (upstream VectifyAI release from PyPI) ──
+# Pinned. Dependabot bumps these two lines when a new release comes out.
+pageindex==0.8.3
+litellm==1.111.1
+
+# ── PDF parsing ───────────────────────────────────────────────
 pymupdf==1.26.4
-PyPDF2==3.0.1
-python-dotenv==1.1.0
-pyyaml==6.0.2
 
 # ── API server ────────────────────────────────────────────────
 fastapi==0.127.0
 uvicorn[standard]==0.40.0
 python-multipart==0.0.21
-pydantic==2.12.5
+pydantic==2.14.4
 
 # ── Database (PostgreSQL) ─────────────────────────────────────
-asyncpg==0.31.0
+asyncpg==0.32.0
 
 # ── Cache (Redis) ─────────────────────────────────────────────
 redis[hiredis]==7.1.0
-
-# ── Optional: agentic RAG demo ────────────────────────────────
-# openai-agents

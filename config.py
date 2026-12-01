@@ -107,7 +107,8 @@ def load_config() -> AppConfig:
     )
 
     llm = LiteLLMConfig(
-        proxy_url=os.getenv("LITELLM_PROXY_URL", "https://llm.up.railway.app"),
+        # Railway private network: no public hop, no TLS handshake.
+        proxy_url=os.getenv("LITELLM_PROXY_URL", "http://llm.railway.internal:8080"),
         proxy_key=os.getenv("LITELLM_PROXY_KEY", ""),
         default_model=os.getenv("PAGEINDEX_DEFAULT_MODEL", "gpt-4o-2024-11-20"),
         request_timeout=int(os.getenv("LLM_REQUEST_TIMEOUT", "120")),

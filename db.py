@@ -194,6 +194,23 @@ class Database:
             )
         logger.warning(f"Document failed: {doc_id} — {error[:200]}")
 
+    async def fail_interrupted_documents(self) -> int:
+        """
+        Mark documents left in 'processing' as failed. Called once at startup:
+        this service runs as a single instance, so anything still 'processing'
+        then was cut off by a restart. Returns how many were marked.
+        """
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE documents
+                SET status = 'failed',
+                    error_message = 'Interrupted by a server restart. Upload it again.'
+                WHERE status = 'processing'
+                """
+            )
+        return int(result.split()[-1])
+
     async def get_document(self, doc_id: str) -> Optional[dict]:
         """Get document metadata (without tree)."""
         async with self._pool.acquire() as conn:
