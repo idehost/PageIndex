@@ -22,7 +22,9 @@ SERVICE_KEY = "test-service-key"
 AUTH = {"Authorization": f"Bearer {SERVICE_KEY}"}
 
 # Sections are long enough that PageIndex asks the LLM to summarise them.
-LEAVE = "Staff get 24 days of paid leave each year. " * 60
+# The NUL character stands in for what real PDF text can contain. PostgreSQL
+# refuses to store it, so the server must remove it.
+LEAVE = "Staff get 24 days of paid leave each year.\x00 " * 60
 EXPENSES = "Claims are paid within 10 working days. " * 60
 HANDBOOK_MD = f"# Handbook\n\nIntro.\n\n## Leave policy\n\n{LEAVE}\n\n## Expenses\n\n{EXPENSES}\n"
 

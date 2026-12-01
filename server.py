@@ -410,6 +410,9 @@ async def _background_index(
 
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
 
+            # PDF text can contain NUL characters, which PostgreSQL cannot store.
+            tree = _strip_nul(tree)
+
             # Extract metadata from tree
             page_count = _extract_page_count(tree)
             description = _extract_description(tree)
@@ -434,7 +437,7 @@ async def _background_index(
 
         except Exception as e:
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
-            error_msg = f"{type(e).__name__}: {str(e)}"
+            error_msg = _strip_nul(f"{type(e).__name__}: {str(e)}")
             await db.update_document_failed(doc_id, error_msg)
             await cache.invalidate_document(doc_id)
             logger.error(f"Indexing failed: {doc_id} — {error_msg}")
@@ -741,6 +744,17 @@ def _parse_llm_json(text: str) -> dict:
         json_str = text.split("```")[1].split("```")[0].strip()
         return json.loads(json_str)
     raise ValueError(f"Could not parse LLM JSON response: {text[:300]}")
+
+
+def _strip_nul(obj):
+    """Remove NUL characters from every string in a tree (or from one string)."""
+    if isinstance(obj, str):
+        return obj.replace("\x00", "")
+    if isinstance(obj, dict):
+        return {key: _strip_nul(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [_strip_nul(item) for item in obj]
+    return obj
 
 
 def _remove_fields(obj, fields: list):
