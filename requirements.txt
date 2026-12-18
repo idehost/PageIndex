@@ -1,6 +1,6 @@
 # ── PageIndex library (upstream VectifyAI release from PyPI) ──
 # Pinned. Dependabot bumps these two lines when a new release comes out.
-pageindex==0.8.12
+pageindex==0.8.13
 litellm==1.113.5
 
 # ── PDF parsing ───────────────────────────────────────────────
